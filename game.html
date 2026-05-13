@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Cards Against Humanity - Andromeda Station</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pixi.js/8.2.0/pixi.min.js"></script>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        body {
+            font-family: Arial, sans-serif;
+            background-color: #000;
+            color: #fff;
+            height: 100vh;
+            overflow: hidden;
+            display: flex;
+        }
+        #game-container {
+            flex: 1;
+            position: relative;
+        }
+        #info-panel {
+            width: 300px;
+            background: rgba(0, 0, 0, 0.7);
+            padding: 20px;
+            overflow-y: auto;
+        }
+        .status {
+            margin: 10px 0;
+            padding: 10px;
+            border-radius: 5px;
+        }
+        .status.waiting {
+            background: rgba(255, 255, 0, 0.2);
+        }
+        .status.playing {
+            background: rgba(0, 255, 0, 0.2);
+        }
+        .button {
+            display: inline-block;
+            padding: 10px 20px;
+            background: #ff0;
+            color: #000;
+            text-decoration: none;
+            border-radius: 5px;
+            margin: 10px 5px;
+            cursor: pointer;
+            text-align: center;
+        }
+        .button:disabled {
+            background: #777;
+            cursor: not-allowed;
+        }
+        .hand {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin: 20px 0;
+        }
+        .hand-card {
+            width: 100px;
+            height: 150px;
+            background: #fff;
+            color: #000;
+            border-radius: 10px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 14px;
+            cursor: pointer;
+            transition: transform 0.2s;
+        }
+        .hand-card:hover {
+            transform: scale(1.05);
+        }
+        .hand-card.selected {
+            background: #ff0;
+        }
+        .submitted-cards {
+            display: flex;
+            gap: 20px;
+            margin: 20px 0;
+            justify-content: center;
+            flex-wrap: wrap;
+        }
+        .submitted-card {
+            background: #fff;
+            color: #000;
+            border-radius: 10px;
+            padding: 15px;
+            min-width: 200px;
+            text-align: center;
+            cursor: pointer;
+        }
+        .submitted-card:hover {
+            background: #ff0;
+        }
+        .submitted-card.winner {
+            background: #0f0 !important;
+        }
+        .round-info {
+            background: rgba(0, 0, 255, 0.2);
+            padding: 10px;
+            border-radius: 5px;
+            margin: 10px 0;
+        }
+        .player-item {
+            background: rgba(255, 255, 255, 0.1);
+            padding: 10px;
+            margin: 5px 0;
+            border-radius: 5px;
+            display: flex;
+            justify-content: space-between;
+        }
+        .host-badge {
+            background: #ff0;
+            color: #000;
+            padding: 2px 6px;
+            border-radius: 3px;
+            font-size: 12px;
+            margin-left: 10px;
+        }
+    </style>
+</head>
+<body>
+    <div id="game-container"></div>
+    <div id="info-panel">
+        <div class="status" id="game-status">
+            Game Status: Waiting
+        </div>
+        
+        <div class="round-info" id="round-info">
+            Round: 0
+        </div>
+        
+        <div id="player-list">
+            <h3>Players:</h3>
+        </div>
+        
+        <div id="start-game-section">
+            <!-- Start game button will appear here for host -->
+        </div>
+        
+        <div id="hand-section">
+            <h3>Your Hand:</h3>
+            <div class="hand" id="hand-container"></div>
+            <button class="button" id="submit-card-btn" disabled>Submit Card</button>
+        </div>
+        
+        <div id="submitted-cards-section">
+            <h3>Submitted Cards:</h3>
+            <div class="submitted-cards" id="submitted-cards-container"></div>
+            
+            <div id="winner-picker-section">
+                <h3>Pick a Winner:</h3>
+                <div id="winner-picker"></div>
+            </div>
+        </div>
+        
+        <div id="black-card-section">
+            <h3>Black Card:</h3>
+            <div class="black-card" id="black-card-text"></div>
+        </div>
+        
+        <div id="winner-section">
+            <h3>Round Winner:</h3>
+            <div class="winner" id="winner-text"></div>
+        </div>
+    </div>
+
+    <script>
+        // Game state
+        let gameState = {
+            gameId: null,
+            playerId: null,
+            status: 'waiting',
+            currentRound: 0,
+            players: [],
+            isPlayerTurn: false,
+            blackCard: null,
+            submittedCards: [],
+            roundWinner: null,
+            scores: {}
+        };
+        
+        // PixiJS visualization
+        const gameViz = new CAGameVisualization();
+        
+        // Initialize game
+        async function initGame() {
+            try {
+                // Get or create player based on IP
+                const ipResponse = await fetch('https://api.ipify.org?format=json');
+                const ipData = await ipResponse.json();
+                const userIp = ipData.ip;
+                
+                // Create or get player
+                const playerResponse = await fetch('db.php?action=get_or_create_player&ip=' + encodeURIComponent(userIp));
+                const playerData = await playerResponse.json();
+                gameState.playerId = playerData.player_id;
+                
+                // Get or create game
+                const gameResponse = await fetch('db.php?action=get_active_game');
+                const gameData = await gameResponse.json();
+                gameState.gameId = gameData.game_id;
+                
+                // Add player to game
+                await fetch('db.php?action=add_player_to_game', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded'
+                    },
+                    body: `game_id=${gameState.gameId}&player_id=${gameState.playerId}`
+                });
+                
+                // Start updating game state
+                updateGameState();
+                setInterval(updateGameState, 1000); // Poll every second
+                
+            } catch (error) {
+                console.error('Error initializing game:', error);
+                alert('Failed to initialize game. Please refresh and try again.');
+            }
+        }
+        
+        // Update game state from server
+        async function updateGameState() {
+            try {
+                const response = await fetch(`game_state.php?game_id=${gameState.gameId}&player_id=${gameState.playerId}`);
+                const newState = await response.json();
+                
+                // Update state
+                Object.assign(gameState, newState);
+                
+                // Update UI
+                updateUI();
+                
+                // Update PixiJS visualization
+                gameViz.updateGameState({
+                    currentBlackCard: gameState.blackCard,
+                    playerHands: gameState.playerHands || {},
+                    submittedCards: gameState.submittedCards,
+                    roundWinner: gameState.roundWinner,
+                    scores: gameState.scores || {},
+                    currentPlayerTurn: gameState.isPlayerTurn ? gameState.playerId : null
+                });
+                
+            } catch (error) {
+                console.error('Error updating game state:', error);
+            }
+        }
+        
+        // Update UI elements
+        function updateUI() {
+            // Update status
+            const statusEl = document.getElementById('game-status');
+            statusEl.textContent = `Game Status: ${gameState.status.charAt(0).toUpperCase() + gameState.status.slice(1)}`;
+            statusEl.className = `status ${gameState.status}`;
+            
+            // Update round info
+            document.getElementById('round-info').textContent = `Round: ${gameState.currentRound}`;
+            
+            // Update player list
+            const playerListEl = document.getElementById('player-list');
+            playerListEl.innerHTML = '<h3>Players:</h3>';
+            gameState.players.forEach(player => {
+                const playerItem = document.createElement('div');
+                playerItem.className = 'player-item';
+                playerItem.innerHTML = `
+                    ${player.nickname || 'Anonymous'}
+                    ${player.is_host ? '<span class="host-badge">HOST</span>' : ''}
+                    ${player.is_turn ? '<span style="color: #0f0;">(Your Turn)</span>' : ''}
+                `;
+                playerListEl.appendChild(playerItem);
+            });
+            
+            // Update start game section (only for host)
+            const startGameSection = document.getElementById('start-game-section');
+            if (gameState.status === 'waiting' && gameState.is_host) {
+                startGameSection.innerHTML = '<button class="button" id="start-game-btn">Start Game</button>';
+                document.getElementById('start-game-btn').addEventListener('click', startGame);
+            } else {
+                startGameSection.innerHTML = '';
+            }
+            
+            // Update hand section
+            const handSection = document.getElementById('hand-section');
+            if (gameState.status === 'playing' && gameState.isPlayerTurn && gameState.playerHand) {
+                handSection.style.display = 'block';
+                const handContainer = document.getElementById('hand-container');
+                handContainer.innerHTML = '';
+                
+                gameState.playerHand.forEach(card => {
+                    const cardEl = document.createElement('div');
+                    cardEl.className = 'hand-card';
+                    cardEl.dataset.cardId = card.id;
+                    cardEl.textContent = card.text;
+                    cardEl.addEventListener('click', () => {
+                        document.querySelectorAll('.hand-card').forEach(c => c.classList.remove('selected'));
+                        cardEl.classList.add('selected');
+                    });
+                    handContainer.appendChild(cardEl);
+                });
+                
+                // Enable/disable submit button
+                const submitBtn = document.getElementById('submit-card-btn');
+                submitBtn.disabled = !document.querySelector('.hand-card.selected');
+            } else {
+                handSection.style.display = 'none';
+            }
+            
+            // Update submitted cards section
+            const submittedCardsSection = document.getElementById('submitted-cards-section');
+            if (gameState.status === 'playing' && !gameState.isPlayerTurn && gameState.submittedCards.length > 0) {
+                submittedCardsSection.style.display = 'block';
+                const submittedCardsContainer = document.getElementById('submitted-cards-container');
+                submittedCardsContainer.innerHTML = '';
+                
+                gameState.submittedCards.forEach(card => {
+                    const cardEl = document.createElement('div');
+                    cardEl.className = 'submitted-card';
+                    cardEl.dataset.playerId = card.player_id;
+                    cardEl.textContent = card.text;
+                    if (card.is_winner) {
+                        cardEl.classList.add('winner');
+                        cardEl.innerHTML += '<div style="margin-top: 10px; color: #0f0; font-weight: bold;">WINNER!</div>';
+                    }
+                    submittedCardsContainer.appendChild(cardEl);
+                });
+                
+                // Update winner picker (only for host)
+                const winnerPickerSection = document.getElementById('winner-picker-section');
+                if (gameState.is_host && !gameState.roundWinner) {
+                    winnerPickerSection.style.display = 'block';
+                    const winnerPicker = document.getElementById('winner-picker');
+                    winnerPicker.innerHTML = '';
+                    
+                    gameState.submittedCards.forEach(card => {
+                        const button = document.createElement('button');
+                        button.className = 'button';
+                        button.dataset.playerId = card.player_id;
+                        button.textContent = card.player_nickname || 'Anonymous';
+                        winnerPicker.appendChild(button);
+                    });
+                } else {
+                    winnerPickerSection.style.display = 'none';
+                }
+            } else {
+                submittedCardsSection.style.display = 'none';
+                document.getElementById('winner-picker-section').style.display = 'none';
+            }
+            
+            // Update black card
+            const blackCardEl = document.getElementById('black-card-text');
+            if (gameState.blackCard) {
+                blackCardEl.innerHTML = gameState.blackCard.text.replace(/\n/g, '<br>');
+            } else {
+                blackCardEl.innerHTML = '';
+            }
+            
+            // Update winner
+            const winnerEl = document.getElementById('winner-text');
+            if (gameState.roundWinner) {
+                winnerEl.innerHTML = `${gameState.roundWinner.nickname} (<span style="color: #0f0;">+1 point</span>)`;
+            } else {
+                winnerEl.innerHTML = '';
+            }
+        }
+        
+        // Start game function
+        function startGame() {
+            fetch('index.php', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: 'action=start_game'
+            })
+            .then(response => response.json())
+            .then(result => {
+                if (!result.success) {
+                    alert(result.error || 'Failed to start game');
+                }
+            })
+            .catch(error => {
+                console.error('Error starting game:', error);
+                alert('Failed to start game');
+            });
+        }
+        
+        // Submit card function
+        document.getElementById('submit-card-btn').addEventListener('click', async () => {
+            const selectedCard = document.querySelector('.hand-card.selected');
+            if (!selectedCard) return;
+            
+            try {
+                const response = await fetch('index.php', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body: `action=submit_card&card_id=${selectedCard.dataset.cardId}`
+                });
+                const result = await response.json();
+                if (result.success) {
+                    // Card submitted, UI will update via polling
+                    selectedCard.classList.remove('selected');
+                } else {
+                    alert(result.error || 'Failed to submit card');
+                }
+            } catch (error) {
+                console.error('Error submitting card:', error);
+                alert('Failed to submit card');
+            }
+        });
+        
+        // Pick winner function
+        document.getElementById('winner-picker').addEventListener('click', async (e) => {
+            if (e.target.tagName === 'BUTTON') {
+                const playerId = e.target.dataset.playerId;
+                try {
+                    const response = await fetch('index.php', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                        body: `action=pick_winner&winner_id=${playerId}`
+                    });
+                    const result = await response.json();
+                    if (result.success) {
+                        // Winner picked, UI will update via polling
+                    } else {
+                        alert(result.error || 'Failed to pick winner');
+                    }
+                } catch (error) {
+                    console.error('Error picking winner:', error);
+                    alert('Failed to pick winner');
+                }
+            }
+        });
+        
+        // Initialize game when page loads
+        window.addEventListener('load', initGame);
+        
+        // Handle resize
+        window.addEventListener('resize', () => {
+            gameViz.resize(window.innerWidth - 300, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
