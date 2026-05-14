@@ -60,6 +60,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     exit;
 }
 
+// Handle nickname change via AJAX
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'change_nickname') {
+    $newNickname = trim($_POST['nickname'] ?? '');
+    if ($newNickname === '') {
+        echo json_encode(['success' => false, 'error' => 'Nickname cannot be empty']);
+        exit;
+    }
+    if (mb_strlen($newNickname) > 50) {
+        echo json_encode(['success' => false, 'error' => 'Nickname must be at most 50 characters']);
+        exit;
+    }
+
+    $stmt = $pdo->prepare("UPDATE players SET nickname = ? WHERE id = ?");
+    $ok = $stmt->execute([$newNickname, $playerId]);
+    if ($ok) {
+        $_SESSION['nickname'] = $newNickname;
+        setcookie('nickname', $newNickname, time() + (86400 * 30), "/");
+    }
+
+    echo json_encode([
+        'success' => $ok,
+        'error' => $ok ? null : 'Failed to change nickname'
+    ]);
+    exit;
+}
+
 // Handle game start via AJAX
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'start_game') {
     if (isGameHost($gameId, $playerId)) {
@@ -73,6 +99,60 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         echo json_encode(['success' => false, 'error' => 'Only host can start game']);
         exit;
     }
+}
+
+// Handle game stop via AJAX
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'stop_game') {
+    if (isGameHost($gameId, $playerId)) {
+        $ok = stopGame($gameId);
+        if ($ok) {
+            unset($_SESSION['game_id']);
+        }
+        echo json_encode([
+            'success' => $ok,
+            'error' => $ok ? null : 'Failed to stop game'
+        ]);
+        exit;
+    } else {
+        echo json_encode(['success' => false, 'error' => 'Only host can stop game']);
+        exit;
+    }
+}
+
+// Allow claiming host when current host is offline.
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'claim_host') {
+    $ok = claimHostIfOffline((int)$gameId, (int)$playerId);
+    echo json_encode([
+        'success' => $ok,
+        'error' => $ok ? null : 'Host is not offline long enough or you are not in this game.'
+    ]);
+    exit;
+}
+
+// Handle player removal (round host/judge only)
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'remove_player') {
+    $targetPlayerId = isset($_POST['target_player_id']) ? (int)$_POST['target_player_id'] : 0;
+    if ($targetPlayerId <= 0) {
+        echo json_encode(['success' => false, 'error' => 'Invalid player']);
+        exit;
+    }
+
+    $ok = removePlayerFromGame((int)$gameId, (int)$playerId, (int)$targetPlayerId);
+    echo json_encode([
+        'success' => $ok,
+        'error' => $ok ? null : 'Only the round host can remove players (and not themselves).'
+    ]);
+    exit;
+}
+
+// Handle refunding the player's hand once per round
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'refund_hand') {
+    $ok = refundPlayerHand($gameId, $playerId);
+    echo json_encode([
+        'success' => $ok,
+        'error' => $ok ? null : 'Refund unavailable. You may only refund once per round before submitting.'
+    ]);
+    exit;
 }
 
 // Handle picking winner via AJAX
@@ -109,7 +189,6 @@ $winner = getRoundWinner($gameId);
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Cards Against Humanity - Andromeda Station</title>
-    <script src="https://pixijs.download/release/pixi.min.js"></script>
     <style>
         * {
             margin: 0;
@@ -282,6 +361,326 @@ $winner = getRoundWinner($gameId);
             border-radius: 5px;
             margin: 10px 0;
         }
+        .round-timer {
+            background: rgba(255, 255, 255, 0.08);
+            padding: 8px 10px;
+            border-radius: 5px;
+            margin: 8px 0 14px 0;
+            color: #ffef9b;
+            font-size: 14px;
+        }
+        .round-timer.expired {
+            color: #ff8e8e;
+        }
+
+        :root {
+            --bg-0: #060915;
+            --bg-1: #0e152b;
+            --bg-2: #111c38;
+            --panel-w: 380px;
+            --text: #eef3ff;
+            --muted: #97a6cf;
+            --accent: #51d0ff;
+            --ok: #7dff91;
+            --warn: #ffda6b;
+            --danger: #ff6d7f;
+            --card: rgba(13, 20, 40, 0.82);
+            --line: rgba(145, 175, 255, 0.22);
+            --radius: 14px;
+        }
+
+        body {
+            background:
+                radial-gradient(900px 500px at 0% 0%, #1a2452 0%, transparent 60%),
+                radial-gradient(700px 400px at 85% 75%, #0f3b5c 0%, transparent 60%),
+                var(--bg-0);
+            color: var(--text);
+            font-family: "Segoe UI", "Inter", "Trebuchet MS", sans-serif;
+            overflow: hidden;
+        }
+
+        .container {
+            display: grid;
+            grid-template-columns: 1fr var(--panel-w);
+            gap: 12px;
+            height: 100vh;
+            padding: 12px;
+        }
+
+        #game-container {
+            border: 1px solid var(--line);
+            border-radius: var(--radius);
+            overflow: hidden;
+            min-width: 0;
+            background: rgba(5, 8, 20, 0.75);
+            padding: 14px;
+        }
+
+        .game-board {
+            height: 100%;
+            display: grid;
+            grid-template-rows: auto auto 1fr auto;
+            gap: 12px;
+        }
+
+        .board-meta {
+            display: flex;
+            justify-content: space-between;
+            gap: 10px;
+            flex-wrap: wrap;
+            color: var(--muted);
+            font-size: 13px;
+        }
+
+        .board-black-card {
+            border: 1px solid rgba(255, 255, 255, 0.22);
+            border-radius: 16px;
+            background: #101317;
+            color: #f7f7f7;
+            padding: 18px;
+            min-height: 120px;
+            font-size: 24px;
+            line-height: 1.3;
+            display: flex;
+            align-items: center;
+        }
+
+        .board-submissions {
+            overflow: auto;
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+            gap: 10px;
+            align-content: start;
+        }
+
+        .board-sub-card {
+            background: rgba(255, 255, 255, 0.96);
+            color: #141414;
+            border-radius: 12px;
+            border: 1px solid rgba(0, 0, 0, 0.2);
+            padding: 12px;
+            min-height: 120px;
+            font-size: 14px;
+            line-height: 1.25;
+        }
+
+        .board-sub-card.winner {
+            background: #16381b;
+            color: #e5ffe8;
+            border-color: #35ca5d;
+        }
+
+        .board-footer {
+            color: var(--muted);
+            font-size: 13px;
+        }
+
+        #info-panel {
+            width: auto;
+            background: linear-gradient(180deg, rgba(10, 17, 34, 0.95), rgba(8, 12, 24, 0.95));
+            border: 1px solid var(--line);
+            border-radius: var(--radius);
+            padding: 12px;
+            overflow-y: auto;
+            backdrop-filter: blur(8px);
+        }
+
+        .panel-top {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            margin-bottom: 8px;
+        }
+
+        .panel-title {
+            font-size: 13px;
+            letter-spacing: 0.08em;
+            color: var(--muted);
+            text-transform: uppercase;
+        }
+
+        #panel-collapse-btn {
+            background: rgba(81, 208, 255, 0.15);
+            color: var(--accent);
+            border: 1px solid rgba(81, 208, 255, 0.35);
+            border-radius: 999px;
+            padding: 6px 10px;
+            cursor: pointer;
+            font-size: 12px;
+        }
+
+        .container.panel-collapsed {
+            grid-template-columns: 1fr 58px;
+        }
+
+        .container.panel-collapsed #info-panel {
+            overflow: hidden;
+            padding: 10px 8px;
+        }
+
+        .container.panel-collapsed #info-panel > *:not(.panel-top) {
+            display: none !important;
+        }
+
+        .status {
+            border: 1px solid rgba(125, 255, 145, 0.35);
+            background: rgba(55, 120, 75, 0.22);
+            border-radius: 10px;
+            margin: 6px 0;
+        }
+
+        .status.waiting {
+            border-color: rgba(255, 218, 107, 0.45);
+            background: rgba(122, 103, 38, 0.25);
+        }
+
+        .status.finished {
+            border-color: rgba(255, 109, 127, 0.45);
+            background: rgba(122, 44, 57, 0.24);
+        }
+
+        .round-info,
+        .round-timer,
+        #turn-hint {
+            border: 1px solid var(--line);
+            border-radius: 10px;
+            background: var(--card);
+            margin: 6px 0;
+        }
+
+        #turn-hint {
+            padding: 10px;
+            color: var(--muted);
+        }
+
+        .section {
+            border: 1px solid var(--line);
+            border-radius: 12px;
+            background: var(--card);
+            margin-top: 10px;
+            overflow: hidden;
+        }
+
+        .section > summary {
+            list-style: none;
+            cursor: pointer;
+            padding: 10px 12px;
+            font-weight: 600;
+            user-select: none;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .section > summary::-webkit-details-marker {
+            display: none;
+        }
+
+        .section > summary::after {
+            content: "▾";
+            color: var(--muted);
+            font-size: 13px;
+        }
+
+        .section:not([open]) > summary::after {
+            content: "▸";
+        }
+
+        .section-body {
+            padding: 8px 10px 12px 10px;
+        }
+
+        .collapsed-section {
+            display: none !important;
+        }
+
+        .player-item {
+            border: 1px solid rgba(168, 190, 255, 0.2);
+            background: rgba(255, 255, 255, 0.04);
+        }
+
+        .hand {
+            gap: 8px;
+            margin: 8px 0;
+            max-height: 40vh;
+            overflow: auto;
+        }
+
+        .hand-card {
+            width: calc(50% - 4px);
+            min-height: 124px;
+            height: auto;
+            padding: 10px;
+            border: 1px solid rgba(17, 20, 30, 0.35);
+        }
+
+        .hand-card.selected {
+            background: #e8f7ff;
+            border-color: #4dc9ff;
+            box-shadow: 0 0 0 2px rgba(77, 201, 255, 0.28) inset;
+        }
+
+        .submitted-cards {
+            gap: 10px;
+            margin: 8px 0;
+            flex-wrap: wrap;
+        }
+
+        .submitted-card {
+            min-width: 0;
+            width: 100%;
+            border: 1px solid rgba(17, 20, 30, 0.35);
+        }
+
+        .button {
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: linear-gradient(180deg, #66dcff, #3db6e0);
+            color: #031322;
+            font-weight: 700;
+            margin: 6px 0;
+        }
+
+        .button:disabled {
+            background: #445062;
+            color: #b5bfd8;
+            border-color: transparent;
+        }
+
+        .black-card {
+            font-size: 18px;
+            line-height: 1.35;
+            margin: 6px 0 0 0;
+            min-height: 90px;
+        }
+
+        .winner {
+            border-radius: 10px;
+            padding: 10px;
+            color: #04200a;
+            font-weight: 700;
+        }
+
+        @media (max-width: 1080px) {
+            :root { --panel-w: 340px; }
+        }
+
+        @media (max-width: 860px) {
+            .container {
+                grid-template-columns: 1fr;
+                grid-template-rows: 48vh 1fr;
+                padding: 8px;
+            }
+
+            #info-panel {
+                min-height: 0;
+            }
+
+            .container.panel-collapsed {
+                grid-template-columns: 1fr;
+                grid-template-rows: 1fr 58px;
+            }
+        }
     </style>
 </head>
 <body>
@@ -296,10 +695,43 @@ $winner = getRoundWinner($gameId);
         </div>
     <?php else: ?>
         <div class="container">
-            <div id="game-container"></div>
+            <div id="game-container">
+                <div class="game-board">
+                    <div class="board-meta">
+                        <div id="board-meta-left">Round --</div>
+                        <div id="board-meta-right">Waiting</div>
+                    </div>
+                    <div class="board-black-card" id="board-black-card">Waiting for black card...</div>
+                    <div class="board-submissions" id="board-submissions"></div>
+                    <div class="board-footer" id="board-footer">Submissions will appear here.</div>
+                </div>
+            </div>
             <div id="info-panel">
+                <div class="panel-top">
+                    <div class="panel-title">Game Controls</div>
+                    <button id="panel-collapse-btn" type="button">Hide</button>
+                </div>
+                <div id="quick-toggles" style="display:flex; gap:6px; flex-wrap:wrap; margin: 4px 0 8px 0;">
+                    <button class="button" id="toggle-hand-btn" style="margin:0; padding:6px 10px;">Hand</button>
+                    <button class="button" id="toggle-submitted-btn" style="margin:0; padding:6px 10px;">Submitted</button>
+                    <button class="button" id="toggle-blackcard-btn" style="margin:0; padding:6px 10px;">Black Card</button>
+                    <button class="button" id="toggle-players-btn" style="margin:0; padding:6px 10px;">Players</button>
+                </div>
                 <div class="status <?= $gameState['status'] ?>">
                     Game Status: <?= ucfirst($gameState['status']) ?>
+                </div>
+                <div style="margin: 8px 0 12px 0;">
+                    <div style="font-size: 12px; color:#bbb; margin-bottom:4px;">Your nickname</div>
+                    <div style="display:flex; gap:6px;">
+                        <input
+                            id="nickname-input"
+                            type="text"
+                            maxlength="50"
+                            value="<?= htmlspecialchars($nickname) ?>"
+                            style="flex:1; padding:6px 8px; border-radius:4px; border:1px solid #444; background:#111; color:#fff;"
+                        />
+                        <button class="button" id="change-nickname-btn" style="margin:0; padding:8px 10px;">Change</button>
+                    </div>
                 </div>
 
                 <div id="start-game-container"></div>
@@ -307,6 +739,7 @@ $winner = getRoundWinner($gameId);
                 <div class="round-info" id="round-info">
                     Round: <?= $gameState['current_round'] ?>
                 </div>
+                <div class="round-timer" id="round-timer">Round timer: --</div>
 
                 <div class="player-list" id="player-list">
                     <h3>Players:</h3>
@@ -332,6 +765,7 @@ $winner = getRoundWinner($gameId);
                         <?php endforeach; ?>
                     </div>
                     <button class="button" id="submit-card-btn" <?= count($answerCards) < 1 ? 'disabled' : '' ?>>Submit Card</button>
+                <button class="button" id="refund-hand-btn" style="display:none; margin-left:10px; background:#4d90fe;">Refund Hand</button>
                 </div>
 
                 <div id="submitted-section">
@@ -372,36 +806,84 @@ $winner = getRoundWinner($gameId);
         document.addEventListener('DOMContentLoaded', async function() {
             const gameContainer = document.getElementById('game-container');
             const infoPanel = document.getElementById('info-panel');
+            const layoutContainer = document.querySelector('.container');
             if (!gameContainer || !infoPanel) {
                 return;
             }
 
-            const pixiCanvas = document.createElement('canvas');
-            const app = new PIXI.Application();
-            await app.init({
-                canvas: pixiCanvas,
-                width: window.innerWidth - 300,
-                height: window.innerHeight,
-                backgroundColor: 0x000000
+            const panelToggleBtn = document.getElementById('panel-collapse-btn');
+            panelToggleBtn?.addEventListener('click', () => {
+                layoutContainer?.classList.toggle('panel-collapsed');
+                const collapsed = layoutContainer?.classList.contains('panel-collapsed');
+                panelToggleBtn.textContent = collapsed ? 'Show' : 'Hide';
+                setTimeout(() => window.dispatchEvent(new Event('resize')), 80);
             });
-            gameContainer.appendChild(pixiCanvas);
 
-            const background = new PIXI.Graphics();
-            app.stage.addChild(background);
-
-            function drawBackground() {
-                background.clear();
-                background.beginFill(0x000033);
-                background.drawRect(0, 0, app.screen.width, app.screen.height);
-                background.endFill();
+            function setSectionToggle(buttonId, sectionId) {
+                const button = document.getElementById(buttonId);
+                const section = document.getElementById(sectionId);
+                button?.addEventListener('click', () => {
+                    if (!section) return;
+                    section.classList.toggle('collapsed-section');
+                    const hidden = section.classList.contains('collapsed-section');
+                    button.style.opacity = hidden ? '0.6' : '1';
+                    window.dispatchEvent(new Event('resize'));
+                });
             }
 
-            drawBackground();
+            setSectionToggle('toggle-hand-btn', 'hand-section');
+            setSectionToggle('toggle-submitted-btn', 'submitted-section');
+            setSectionToggle('toggle-blackcard-btn', 'black-card-section');
+            setSectionToggle('toggle-players-btn', 'player-list');
 
-            window.addEventListener('resize', () => {
-                app.renderer.resize(window.innerWidth - 300, window.innerHeight);
-                drawBackground();
-            });
+            function renderBoardState(state) {
+                const metaLeft = document.getElementById('board-meta-left');
+                const metaRight = document.getElementById('board-meta-right');
+                const blackCard = document.getElementById('board-black-card');
+                const submissions = document.getElementById('board-submissions');
+                const footer = document.getElementById('board-footer');
+
+                if (metaLeft) {
+                    const got = state.received_submissions || 0;
+                    const need = state.expected_submissions || 0;
+                    const timer = Number.isFinite(Number(state.round_seconds_left)) ? `${state.round_seconds_left}s` : '--';
+                    metaLeft.textContent = `Round ${state.current_round} • ${got}/${need} submitted • ${timer}`;
+                }
+                if (metaRight) {
+                    metaRight.textContent = `Status: ${state.status}`;
+                }
+                if (blackCard) {
+                    blackCard.innerHTML = state.black_card ? state.black_card.text.replace(/\n/g, '<br>') : 'Waiting for black card...';
+                }
+                if (submissions) {
+                    submissions.innerHTML = '';
+                    const cards = state.submitted_cards || [];
+                    if (cards.length === 0) {
+                        const empty = document.createElement('div');
+                        empty.className = 'board-sub-card';
+                        empty.textContent = 'No submissions yet.';
+                        submissions.appendChild(empty);
+                    } else {
+                        cards.forEach((card) => {
+                            const el = document.createElement('div');
+                            el.className = `board-sub-card${card.is_winner ? ' winner' : ''}`;
+                            el.textContent = card.text || '';
+                            submissions.appendChild(el);
+                        });
+                    }
+                }
+                if (footer) {
+                    if (state.round_winner) {
+                        footer.textContent = `${state.round_winner} won this round.`;
+                    } else if (state.is_judge) {
+                        footer.textContent = state.can_pick_winner ? 'You can pick the winner now.' : 'Waiting for submissions.';
+                    } else if (state.is_player_turn) {
+                        footer.textContent = 'Pick a card on the right panel and submit.';
+                    } else {
+                        footer.textContent = 'Waiting for judge decision.';
+                    }
+                }
+            }
 
             let selectedCardId = null;
             let lastWinner = null;
@@ -468,6 +950,17 @@ $winner = getRoundWinner($gameId);
                         item.appendChild(turn);
                     }
 
+                    if (window.__canManagePlayers && Number(window.__selfPlayerId) !== Number(player.id)) {
+                        const removeBtn = document.createElement('button');
+                        removeBtn.className = 'button remove-player-btn';
+                        removeBtn.dataset.playerId = player.id;
+                        removeBtn.style.marginLeft = '10px';
+                        removeBtn.style.padding = '4px 8px';
+                        removeBtn.style.background = '#ff6d7f';
+                        removeBtn.textContent = 'Remove';
+                        item.appendChild(removeBtn);
+                    }
+
                     playerList.appendChild(item);
                 });
             }
@@ -480,8 +973,12 @@ $winner = getRoundWinner($gameId);
                     return;
                 }
 
+                const refundBtn = document.getElementById('refund-hand-btn');
                 const canSubmit = state.status === 'playing' && state.is_player_turn && !state.round_winner;
                 handSection.style.display = canSubmit ? 'block' : 'none';
+                if (refundBtn) {
+                    refundBtn.style.display = state.can_refund_hand && canSubmit ? 'inline-block' : 'none';
+                }
                 if (!canSubmit) {
                     selectedCardId = null;
                     return;
@@ -561,6 +1058,8 @@ $winner = getRoundWinner($gameId);
             }
 
             function renderState(state) {
+                window.__selfPlayerId = <?= (int)$playerId ?>;
+                window.__canManagePlayers = !!state.can_manage_players;
                 const statusEl = document.querySelector('.status');
                 const roundInfoEl = document.getElementById('round-info');
                 const blackCardEl = document.getElementById('black-card');
@@ -568,6 +1067,7 @@ $winner = getRoundWinner($gameId);
                 const winnerSection = document.getElementById('winner-section');
                 const startContainer = document.getElementById('start-game-container');
                 const turnHint = document.getElementById('turn-hint');
+                const roundTimerEl = document.getElementById('round-timer');
 
                 if (statusEl) {
                     statusEl.textContent = `Game Status: ${state.status.charAt(0).toUpperCase() + state.status.slice(1)}`;
@@ -581,16 +1081,38 @@ $winner = getRoundWinner($gameId);
                 if (startContainer) {
                     if (state.status === 'waiting' && state.is_host) {
                         startContainer.innerHTML = '<button class="button" id="start-game-btn">Start Game</button>';
+                    } else if (state.status === 'playing' && state.is_host) {
+                        startContainer.innerHTML = '<button class="button" id="stop-game-btn" style="background:#ff6b6b;">Stop Game</button>';
+                    } else if (state.host_offline && !state.is_host) {
+                        const seconds = Number(state.host_offline_seconds || 0);
+                        startContainer.innerHTML = `<button class="button" id="claim-host-btn" style="background:#ffd166;">Claim Host</button><div style="font-size:12px;color:#bbb;">Host offline for ${seconds}s</div>`;
                     } else if (state.status === 'waiting') {
                         startContainer.textContent = 'Waiting for host to start the game...';
+                    } else if (state.status === 'finished') {
+                        startContainer.textContent = 'Game finished.';
                     } else {
                         startContainer.innerHTML = '';
+                    }
+                }
+
+                if (roundTimerEl) {
+                    const hasTimer = Number.isFinite(Number(state.round_seconds_left));
+                    if (!hasTimer || state.status !== 'playing') {
+                        roundTimerEl.textContent = 'Round timer: --';
+                        roundTimerEl.classList.remove('expired');
+                    } else {
+                        const left = Math.max(0, Number(state.round_seconds_left));
+                        const limit = Number(state.round_time_limit_seconds) || 0;
+                        roundTimerEl.textContent = `Round timer: ${left}s / ${limit}s`;
+                        roundTimerEl.classList.toggle('expired', !!state.round_expired);
                     }
                 }
 
                 if (turnHint) {
                     if (state.status !== 'playing') {
                         turnHint.textContent = '';
+                    } else if (state.round_expired) {
+                        turnHint.textContent = 'Round timer expired. Waiting for auto-resolution.';
                     } else if (state.is_judge) {
                         const needed = state.expected_submissions || 0;
                         const got = state.received_submissions || 0;
@@ -605,6 +1127,7 @@ $winner = getRoundWinner($gameId);
                 renderPlayers(state.players || []);
                 renderHand(state);
                 renderSubmittedCards(state);
+                renderBoardState(state);
 
                 if (blackCardEl) {
                     blackCardEl.innerHTML = state.black_card ? state.black_card.text.replace(/\n/g, '<br>') : '';
@@ -666,6 +1189,58 @@ $winner = getRoundWinner($gameId);
                     return;
                 }
 
+                if (event.target.id === 'claim-host-btn') {
+                    try {
+                        const result = await postAction('action=claim_host');
+                        if (!result.success) {
+                            alert(result.error || 'Failed to claim host');
+                        } else {
+                            updateGameState();
+                        }
+                    } catch (error) {
+                        alert('Failed to claim host');
+                    }
+                    return;
+                }
+
+                if (event.target.id === 'change-nickname-btn') {
+                    const nicknameInput = document.getElementById('nickname-input');
+                    const newNickname = nicknameInput ? nicknameInput.value.trim() : '';
+                    if (!newNickname) {
+                        alert('Nickname cannot be empty');
+                        return;
+                    }
+                    try {
+                        const body = `action=change_nickname&nickname=${encodeURIComponent(newNickname)}`;
+                        const result = await postAction(body);
+                        if (!result.success) {
+                            alert(result.error || 'Failed to change nickname');
+                        } else {
+                            updateGameState();
+                        }
+                    } catch (error) {
+                        alert('Failed to change nickname');
+                    }
+                    return;
+                }
+
+                if (event.target.id === 'stop-game-btn') {
+                    if (!confirm('Stop this game now? This will end the current match.')) {
+                        return;
+                    }
+                    try {
+                        const result = await postAction('action=stop_game');
+                        if (!result.success) {
+                            alert(result.error || 'Failed to stop game');
+                        } else {
+                            window.location.reload();
+                        }
+                    } catch (error) {
+                        alert('Failed to stop game');
+                    }
+                    return;
+                }
+
                 if (event.target.id === 'submit-card-btn') {
                     if (!selectedCardId) {
                         return;
@@ -683,6 +1258,21 @@ $winner = getRoundWinner($gameId);
                     return;
                 }
 
+                if (event.target.id === 'refund-hand-btn') {
+                    try {
+                        const result = await postAction('action=refund_hand');
+                        if (!result.success) {
+                            alert(result.error || 'Failed to refund your hand');
+                        } else {
+                            selectedCardId = null;
+                            updateGameState();
+                        }
+                    } catch (error) {
+                        alert('Failed to refund your hand');
+                    }
+                    return;
+                }
+
                 const winnerButton = event.target.closest('#winner-picker button');
                 if (winnerButton) {
                     const winnerId = Number(winnerButton.dataset.playerId);
@@ -696,6 +1286,27 @@ $winner = getRoundWinner($gameId);
                         }
                     } catch (error) {
                         alert('Failed to pick winner');
+                    }
+                }
+
+                const removeButton = event.target.closest('.remove-player-btn');
+                if (removeButton) {
+                    const targetPlayerId = Number(removeButton.dataset.playerId);
+                    if (!targetPlayerId) {
+                        return;
+                    }
+                    if (!confirm('Remove this player from the current game?')) {
+                        return;
+                    }
+                    try {
+                        const result = await postAction(`action=remove_player&target_player_id=${targetPlayerId}`);
+                        if (!result.success) {
+                            alert(result.error || 'Failed to remove player');
+                        } else {
+                            updateGameState();
+                        }
+                    } catch (error) {
+                        alert('Failed to remove player');
                     }
                 }
             });

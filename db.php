@@ -120,6 +120,9 @@ function bootstrapSchema(PDO $pdo): void {
     ");
 
     ensureColumnExists($pdo, 'rounds', 'judge_player_id', 'INT NULL AFTER black_card_text');
+    ensureColumnExists($pdo, 'game_players', 'last_seen_at', 'TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP AFTER joined_at');
+    ensureColumnExists($pdo, 'game_players', 'last_refunded_round', 'INT DEFAULT 0 AFTER last_seen_at');
+    ensureColumnExists($pdo, 'games', 'host_player_id', 'INT NULL AFTER current_round');
 }
 
 function ensureColumnExists(PDO $pdo, string $table, string $column, string $ddl): void {
@@ -195,6 +198,61 @@ function syncCardsFromDirectories(bool $force = false): void {
     }
 }
 
+function getRoundTimeLimitSeconds(): int {
+    global $env;
+    $raw = $env['ROUND_TIME_LIMIT_SECONDS'] ?? 90;
+    $seconds = (int)$raw;
+    if ($seconds < 15) {
+        $seconds = 15;
+    }
+    if ($seconds > 900) {
+        $seconds = 900;
+    }
+    return $seconds;
+}
+
+function getRoundTimingInfo(int $gameId, int $roundNumber): array {
+    global $pdo;
+
+    if ($roundNumber < 1) {
+        return [
+            'started_at' => null,
+            'deadline_ts' => null,
+            'seconds_left' => null,
+            'expired' => false,
+            'time_limit_seconds' => getRoundTimeLimitSeconds(),
+        ];
+    }
+
+    $stmt = $pdo->prepare("
+        SELECT UNIX_TIMESTAMP(created_at) AS started_ts
+        FROM rounds
+        WHERE game_id = ? AND round_number = ?
+        LIMIT 1
+    ");
+    $stmt->execute([$gameId, $roundNumber]);
+    $row = $stmt->fetch();
+
+    $limit = getRoundTimeLimitSeconds();
+    $startedTs = $row && $row['started_ts'] !== null ? (int)$row['started_ts'] : null;
+    $deadlineTs = $startedTs !== null ? $startedTs + $limit : null;
+    $now = time();
+    $secondsLeft = $deadlineTs !== null ? max(0, $deadlineTs - $now) : null;
+
+    return [
+        'started_at' => $startedTs,
+        'deadline_ts' => $deadlineTs,
+        'seconds_left' => $secondsLeft,
+        'expired' => $deadlineTs !== null ? ($deadlineTs <= $now) : false,
+        'time_limit_seconds' => $limit,
+    ];
+}
+
+function isRoundExpired(int $gameId, int $roundNumber): bool {
+    $timing = getRoundTimingInfo($gameId, $roundNumber);
+    return (bool)$timing['expired'];
+}
+
 function getOrCreatePlayer($ip): int {
     global $pdo;
 
@@ -231,10 +289,24 @@ function addPlayerToGame($gameId, $playerId): void {
     $stmt = $pdo->prepare("SELECT id FROM game_players WHERE game_id = ? AND player_id = ?");
     $stmt->execute([$gameId, $playerId]);
     if ($stmt->fetch()) {
+        touchPlayerHeartbeat((int)$gameId, (int)$playerId);
         return;
     }
 
-    $stmt = $pdo->prepare("INSERT INTO game_players (game_id, player_id) VALUES (?, ?)");
+    $stmt = $pdo->prepare("INSERT INTO game_players (game_id, player_id, last_seen_at) VALUES (?, ?, NOW())");
+    $stmt->execute([$gameId, $playerId]);
+
+    $hostStmt = $pdo->prepare("UPDATE games SET host_player_id = ? WHERE id = ? AND host_player_id IS NULL");
+    $hostStmt->execute([(int)$playerId, (int)$gameId]);
+}
+
+function touchPlayerHeartbeat(int $gameId, int $playerId): void {
+    global $pdo;
+    $stmt = $pdo->prepare("
+        UPDATE game_players
+        SET last_seen_at = NOW()
+        WHERE game_id = ? AND player_id = ?
+    ");
     $stmt->execute([$gameId, $playerId]);
 }
 
@@ -300,6 +372,108 @@ function getPlayerIdsForGame(int $gameId): array {
     return array_map(static fn ($row) => (int)$row['player_id'], $stmt->fetchAll());
 }
 
+function getHostPlayerId(int $gameId): ?int {
+    global $pdo;
+
+    $stmt = $pdo->prepare("SELECT host_player_id FROM games WHERE id = ? LIMIT 1");
+    $stmt->execute([$gameId]);
+    $game = $stmt->fetch();
+    $hostId = $game && !empty($game['host_player_id']) ? (int)$game['host_player_id'] : null;
+
+    $players = getPlayerIdsForGame($gameId);
+    if (count($players) === 0) {
+        return null;
+    }
+
+    if ($hostId !== null && in_array($hostId, $players, true)) {
+        return $hostId;
+    }
+
+    $fallbackHost = (int)$players[0];
+    $update = $pdo->prepare("UPDATE games SET host_player_id = ? WHERE id = ?");
+    $update->execute([$fallbackHost, $gameId]);
+    return $fallbackHost;
+}
+
+function getHostPresenceInfo(int $gameId): array {
+    global $pdo;
+
+    $hostId = getHostPlayerId($gameId);
+    if ($hostId === null) {
+        return [
+            'host_player_id' => null,
+            'host_offline' => false,
+            'host_offline_seconds' => 0,
+        ];
+    }
+
+    $stmt = $pdo->prepare("
+        SELECT UNIX_TIMESTAMP(last_seen_at) AS last_seen_ts
+        FROM game_players
+        WHERE game_id = ? AND player_id = ?
+        LIMIT 1
+    ");
+    $stmt->execute([$gameId, $hostId]);
+    $row = $stmt->fetch();
+    $lastSeenTs = $row && !empty($row['last_seen_ts']) ? (int)$row['last_seen_ts'] : 0;
+    $offlineSeconds = $lastSeenTs > 0 ? max(0, time() - $lastSeenTs) : PHP_INT_MAX;
+    $threshold = getRoundTimeLimitSeconds();
+    $offline = $offlineSeconds >= $threshold;
+
+    return [
+        'host_player_id' => $hostId,
+        'host_offline' => $offline,
+        'host_offline_seconds' => $offlineSeconds,
+    ];
+}
+
+function resolveHostFailoverIfNeeded(int $gameId): ?int {
+    global $pdo;
+
+    $presence = getHostPresenceInfo($gameId);
+    $currentHostId = $presence['host_player_id'];
+    if ($currentHostId === null || !$presence['host_offline']) {
+        return $currentHostId;
+    }
+
+    $threshold = getRoundTimeLimitSeconds();
+    $stmt = $pdo->prepare("
+        SELECT player_id
+        FROM game_players
+        WHERE game_id = ?
+          AND player_id <> ?
+          AND UNIX_TIMESTAMP(last_seen_at) >= ?
+        ORDER BY id ASC
+        LIMIT 1
+    ");
+    $stmt->execute([$gameId, $currentHostId, time() - $threshold]);
+    $candidate = $stmt->fetch();
+    if (!$candidate) {
+        return $currentHostId;
+    }
+
+    $newHostId = (int)$candidate['player_id'];
+    $update = $pdo->prepare("UPDATE games SET host_player_id = ? WHERE id = ?");
+    $update->execute([$newHostId, $gameId]);
+    return $newHostId;
+}
+
+function claimHostIfOffline(int $gameId, int $playerId): bool {
+    global $pdo;
+
+    if (!isPlayerInGame($gameId, $playerId)) {
+        return false;
+    }
+
+    $presence = getHostPresenceInfo($gameId);
+    if (!$presence['host_offline']) {
+        return false;
+    }
+
+    $update = $pdo->prepare("UPDATE games SET host_player_id = ? WHERE id = ?");
+    return $update->execute([$playerId, $gameId]);
+}
+
 function getExpectedSubmissionsCount(int $gameId): int {
     $players = getPlayerIdsForGame($gameId);
     return max(0, count($players) - 1);
@@ -321,7 +495,10 @@ function getRoundJudgePlayerId(int $gameId, int $roundNumber): ?int {
     $stmt->execute([$gameId, $roundNumber]);
     $round = $stmt->fetch();
     if ($round && !empty($round['judge_player_id'])) {
-        return (int)$round['judge_player_id'];
+        $existingJudge = (int)$round['judge_player_id'];
+        if (in_array($existingJudge, getPlayerIdsForGame($gameId), true)) {
+            return $existingJudge;
+        }
     }
 
     $players = getPlayerIdsForGame($gameId);
@@ -330,7 +507,59 @@ function getRoundJudgePlayerId(int $gameId, int $roundNumber): ?int {
     }
 
     $judgeIndex = ($roundNumber - 1) % count($players);
-    return $players[$judgeIndex];
+    $judge = $players[$judgeIndex];
+
+    $updateStmt = $pdo->prepare("
+        UPDATE rounds
+        SET judge_player_id = ?
+        WHERE game_id = ? AND round_number = ?
+    ");
+    $updateStmt->execute([$judge, $gameId, $roundNumber]);
+
+    return $judge;
+}
+
+function removeDisconnectedPlayersForRound(int $gameId, int $roundNumber): int {
+    global $pdo;
+
+    if ($roundNumber < 1) {
+        return 0;
+    }
+
+    $timing = getRoundTimingInfo($gameId, $roundNumber);
+    if (!$timing['expired'] || $timing['started_at'] === null) {
+        return 0;
+    }
+
+    $removeStmt = $pdo->prepare("
+        DELETE gp
+        FROM game_players gp
+        LEFT JOIN round_submissions rs
+          ON rs.game_id = gp.game_id
+         AND rs.round_number = ?
+         AND rs.player_id = gp.player_id
+        WHERE gp.game_id = ?
+          AND gp.last_seen_at IS NOT NULL
+          AND UNIX_TIMESTAMP(gp.last_seen_at) <= ?
+          AND rs.id IS NULL
+    ");
+    $removeStmt->execute([$roundNumber, $gameId, (int)$timing['started_at']]);
+    $removed = $removeStmt->rowCount();
+
+    if ($removed > 0) {
+        $cleanupHandStmt = $pdo->prepare("
+            DELETE ph
+            FROM player_hands ph
+            LEFT JOIN game_players gp
+              ON gp.game_id = ph.game_id
+             AND gp.player_id = ph.player_id
+            WHERE ph.game_id = ?
+              AND gp.id IS NULL
+        ");
+        $cleanupHandStmt->execute([$gameId]);
+    }
+
+    return $removed;
 }
 
 function drawRandomBlackCardText(): ?string {
@@ -530,6 +759,149 @@ function isPlayerJudgeForCurrentRound(int $gameId, int $playerId): bool {
     return $judgeId !== null && (int)$judgeId === (int)$playerId;
 }
 
+function canPlayerRefundHand(int $gameId, int $playerId): bool {
+    global $pdo;
+
+    $game = $pdo->prepare("SELECT status, current_round FROM games WHERE id = ? LIMIT 1");
+    $game->execute([$gameId]);
+    $gameRow = $game->fetch();
+    if (!$gameRow || $gameRow['status'] !== 'playing') {
+        return false;
+    }
+
+    $currentRound = (int)$gameRow['current_round'];
+    if ($currentRound < 1 || isRoundExpired($gameId, $currentRound) || getRoundWinnerPlayerId($gameId) !== null) {
+        return false;
+    }
+
+    if (isPlayerJudgeForCurrentRound($gameId, $playerId)) {
+        return false;
+    }
+
+    $submittedStmt = $pdo->prepare(
+        "SELECT COUNT(*) AS c FROM round_submissions WHERE game_id = ? AND round_number = ? AND player_id = ?"
+    );
+    $submittedStmt->execute([$gameId, $currentRound, $playerId]);
+    if ((int)$submittedStmt->fetch()['c'] > 0) {
+        return false;
+    }
+
+    $refundStmt = $pdo->prepare("SELECT last_refunded_round FROM game_players WHERE game_id = ? AND player_id = ? LIMIT 1");
+    $refundStmt->execute([$gameId, $playerId]);
+    $refundRow = $refundStmt->fetch();
+    if (!$refundRow) {
+        return false;
+    }
+
+    return ((int)$refundRow['last_refunded_round']) !== $currentRound;
+}
+
+function refundPlayerHand(int $gameId, int $playerId): bool {
+    global $pdo;
+
+    $currentRound = getCurrentRound($gameId);
+    if ($currentRound < 1 || !canPlayerRefundHand($gameId, $playerId)) {
+        return false;
+    }
+
+    try {
+        $pdo->beginTransaction();
+
+        $delete = $pdo->prepare("DELETE FROM player_hands WHERE game_id = ? AND player_id = ?");
+        $delete->execute([$gameId, $playerId]);
+
+        $next = $pdo->prepare("UPDATE game_players SET last_refunded_round = ? WHERE game_id = ? AND player_id = ?");
+        $next->execute([$currentRound, $gameId, $playerId]);
+
+        ensurePlayerHand($gameId, $playerId, 7);
+
+        $pdo->commit();
+        return true;
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        return false;
+    }
+}
+
+function canManagePlayersForRound(int $gameId, int $playerId): bool {
+    global $pdo;
+
+    $stmt = $pdo->prepare("SELECT status, current_round FROM games WHERE id = ? LIMIT 1");
+    $stmt->execute([$gameId]);
+    $game = $stmt->fetch();
+    if (!$game || $game['status'] !== 'playing' || (int)$game['current_round'] < 1) {
+        return false;
+    }
+
+    return isPlayerJudgeForCurrentRound($gameId, $playerId);
+}
+
+function removePlayerFromGame(int $gameId, int $requesterPlayerId, int $targetPlayerId): bool {
+    global $pdo;
+
+    if ($targetPlayerId <= 0 || $requesterPlayerId <= 0) {
+        return false;
+    }
+
+    if ($requesterPlayerId === $targetPlayerId) {
+        return false;
+    }
+
+    if (!canManagePlayersForRound($gameId, $requesterPlayerId)) {
+        return false;
+    }
+
+    try {
+        $pdo->beginTransaction();
+
+        $existsStmt = $pdo->prepare("
+            SELECT id
+            FROM game_players
+            WHERE game_id = ? AND player_id = ?
+            LIMIT 1
+        ");
+        $existsStmt->execute([$gameId, $targetPlayerId]);
+        if (!$existsStmt->fetch()) {
+            $pdo->rollBack();
+            return false;
+        }
+
+        // Remove target's per-game data first.
+        $delHands = $pdo->prepare("DELETE FROM player_hands WHERE game_id = ? AND player_id = ?");
+        $delHands->execute([$gameId, $targetPlayerId]);
+
+        $delSubs = $pdo->prepare("DELETE FROM round_submissions WHERE game_id = ? AND player_id = ?");
+        $delSubs->execute([$gameId, $targetPlayerId]);
+
+        $delGamePlayer = $pdo->prepare("DELETE FROM game_players WHERE game_id = ? AND player_id = ?");
+        $delGamePlayer->execute([$gameId, $targetPlayerId]);
+
+        $remaining = getPlayerIdsForGame($gameId);
+        if (count($remaining) < 2) {
+            $finish = $pdo->prepare("UPDATE games SET status = 'finished' WHERE id = ?");
+            $finish->execute([$gameId]);
+            $pdo->commit();
+            return true;
+        }
+
+        $currentRound = getCurrentRound($gameId);
+        if ($currentRound >= 1) {
+            // Re-evaluate current round judge if needed.
+            getRoundJudgePlayerId($gameId, $currentRound);
+        }
+
+        $pdo->commit();
+        return true;
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        return false;
+    }
+}
+
 function isPlayerTurnToAnswer($gameId, $playerId): bool {
     global $pdo;
 
@@ -541,6 +913,10 @@ function isPlayerTurnToAnswer($gameId, $playerId): bool {
     }
 
     $currentRound = (int)$game['current_round'];
+    if (isRoundExpired((int)$gameId, $currentRound)) {
+        return false;
+    }
+
     $judgeId = getRoundJudgePlayerId((int)$gameId, $currentRound);
     if ($judgeId !== null && (int)$judgeId === (int)$playerId) {
         return false;
@@ -581,6 +957,10 @@ function getSubmitCardError(int $gameId, int $playerId, int $cardId): ?string {
     $currentRound = (int)$game['current_round'];
     if ($currentRound < 1) {
         return 'Round has not started yet.';
+    }
+
+    if (isRoundExpired($gameId, $currentRound)) {
+        return 'Round timer expired. Waiting for the next round.';
     }
 
     $judgeId = getRoundJudgePlayerId($gameId, $currentRound);
@@ -651,8 +1031,113 @@ function canPlayerPickWinner(int $gameId, int $playerId): bool {
     ");
     $submissionsStmt->execute([$gameId, $currentRound]);
     $submitted = (int)$submissionsStmt->fetch()['c'];
+    if ($submitted <= 0) {
+        return false;
+    }
 
-    return $submitted >= getExpectedSubmissionsCount($gameId);
+    if ($submitted >= getExpectedSubmissionsCount($gameId)) {
+        return true;
+    }
+
+    return isRoundExpired($gameId, $currentRound);
+}
+
+function advanceToNextRound(int $gameId, int $currentRound): bool {
+    global $pdo;
+    $nextRound = $currentRound + 1;
+
+    $update = $pdo->prepare("UPDATE games SET current_round = ? WHERE id = ?");
+    $update->execute([$nextRound, $gameId]);
+
+    return createRoundIfMissing($gameId, $nextRound);
+}
+
+function resolveRoundTimeoutIfNeeded(int $gameId): void {
+    global $pdo;
+
+    $stateStmt = $pdo->prepare("SELECT status, current_round FROM games WHERE id = ? LIMIT 1");
+    $stateStmt->execute([$gameId]);
+    $game = $stateStmt->fetch();
+    if (!$game || $game['status'] !== 'playing') {
+        return;
+    }
+
+    $currentRound = (int)$game['current_round'];
+    if ($currentRound < 1) {
+        return;
+    }
+
+    removeDisconnectedPlayersForRound($gameId, $currentRound);
+
+    $remainingPlayers = getPlayerIdsForGame($gameId);
+    if (count($remainingPlayers) < 2) {
+        $finishStmt = $pdo->prepare("UPDATE games SET status = 'finished' WHERE id = ?");
+        $finishStmt->execute([$gameId]);
+        return;
+    }
+
+    $timing = getRoundTimingInfo($gameId, $currentRound);
+    if (!$timing['expired']) {
+        return;
+    }
+
+    try {
+        $pdo->beginTransaction();
+
+        $lockStmt = $pdo->prepare("
+            SELECT winner_player_id
+            FROM rounds
+            WHERE game_id = ? AND round_number = ?
+            FOR UPDATE
+        ");
+        $lockStmt->execute([$gameId, $currentRound]);
+        $round = $lockStmt->fetch();
+        if (!$round || !empty($round['winner_player_id'])) {
+            $pdo->rollBack();
+            return;
+        }
+
+        $submissionsStmt = $pdo->prepare("
+            SELECT player_id
+            FROM round_submissions
+            WHERE game_id = ? AND round_number = ?
+            ORDER BY RAND()
+            LIMIT 1
+        ");
+        $submissionsStmt->execute([$gameId, $currentRound]);
+        $submission = $submissionsStmt->fetch();
+
+        if ($submission) {
+            $winnerPlayerId = (int)$submission['player_id'];
+
+            $roundUpdate = $pdo->prepare("
+                UPDATE rounds
+                SET winner_player_id = ?
+                WHERE game_id = ? AND round_number = ? AND winner_player_id IS NULL
+            ");
+            $roundUpdate->execute([$winnerPlayerId, $gameId, $currentRound]);
+            if ($roundUpdate->rowCount() > 0) {
+                $scoreUpdate = $pdo->prepare("
+                    UPDATE game_players
+                    SET score = score + 1
+                    WHERE game_id = ? AND player_id = ?
+                ");
+                $scoreUpdate->execute([$gameId, $winnerPlayerId]);
+            }
+        }
+
+        $ok = advanceToNextRound($gameId, $currentRound);
+        if (!$ok) {
+            $pdo->rollBack();
+            return;
+        }
+
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+    }
 }
 
 function startGame($gameId): bool {
@@ -689,12 +1174,20 @@ function startGame($gameId): bool {
     }
 }
 
+function stopGame(int $gameId): bool {
+    global $pdo;
+    $stmt = $pdo->prepare("UPDATE games SET status = 'finished' WHERE id = ?");
+    return $stmt->execute([$gameId]);
+}
+
 function submitCard($gameId, $playerId, $cardId): bool {
     global $pdo;
 
     $gameId = (int)$gameId;
     $playerId = (int)$playerId;
     $cardId = (int)$cardId;
+
+    resolveRoundTimeoutIfNeeded($gameId);
 
     $validationError = getSubmitCardError($gameId, $playerId, $cardId);
     if ($validationError !== null) {
@@ -751,6 +1244,9 @@ function pickWinner($gameId, $pickerPlayerId, $winnerPlayerId): bool {
     $gameId = (int)$gameId;
     $pickerPlayerId = (int)$pickerPlayerId;
     $winnerPlayerId = (int)$winnerPlayerId;
+
+    resolveRoundTimeoutIfNeeded($gameId);
+
     $currentRound = getCurrentRound($gameId);
 
     if ($currentRound < 1 || !canPlayerPickWinner($gameId, $pickerPlayerId)) {
@@ -788,11 +1284,7 @@ function pickWinner($gameId, $pickerPlayerId, $winnerPlayerId): bool {
         ");
         $scoreUpdate->execute([$gameId, $winnerPlayerId]);
 
-        $nextRound = $currentRound + 1;
-        $gameRoundUpdate = $pdo->prepare("UPDATE games SET current_round = ? WHERE id = ?");
-        $gameRoundUpdate->execute([$nextRound, $gameId]);
-
-        $ok = createRoundIfMissing($gameId, $nextRound);
+        $ok = advanceToNextRound($gameId, $currentRound);
         if (!$ok) {
             $pdo->rollBack();
             return false;
@@ -809,17 +1301,8 @@ function pickWinner($gameId, $pickerPlayerId, $winnerPlayerId): bool {
 }
 
 function isGameHost($gameId, $playerId): bool {
-    global $pdo;
-    $stmt = $pdo->prepare("
-        SELECT player_id
-        FROM game_players
-        WHERE game_id = ?
-        ORDER BY id ASC
-        LIMIT 1
-    ");
-    $stmt->execute([(int)$gameId]);
-    $host = $stmt->fetch();
-    return $host && (int)$host['player_id'] === (int)$playerId;
+    $hostId = getHostPlayerId((int)$gameId);
+    return $hostId !== null && $hostId === (int)$playerId;
 }
 
 function getGameState($gameId, $playerId): array {
@@ -827,6 +1310,8 @@ function getGameState($gameId, $playerId): array {
 
     $gameId = (int)$gameId;
     $playerId = (int)$playerId;
+
+    touchPlayerHeartbeat($gameId, $playerId);
 
     $stmt = $pdo->prepare("SELECT status, current_round FROM games WHERE id = ?");
     $stmt->execute([$gameId]);
@@ -846,7 +1331,19 @@ function getGameState($gameId, $playerId): array {
 
     if ($status === 'playing' && $currentRound >= 1) {
         createRoundIfMissing($gameId, $currentRound);
+        resolveRoundTimeoutIfNeeded($gameId);
+        removeDisconnectedPlayersForRound($gameId, $currentRound);
+
+        $refreshStmt = $pdo->prepare("SELECT status, current_round FROM games WHERE id = ?");
+        $refreshStmt->execute([$gameId]);
+        $fresh = $refreshStmt->fetch();
+        if ($fresh) {
+            $status = $fresh['status'];
+            $currentRound = (int)$fresh['current_round'];
+        }
     }
+
+    resolveHostFailoverIfNeeded($gameId);
 
     $playersStmt = $pdo->prepare("
         SELECT p.id, p.ip, p.nickname, gp.score
@@ -858,8 +1355,10 @@ function getGameState($gameId, $playerId): array {
     $playersStmt->execute([$gameId]);
     $players = $playersStmt->fetchAll();
 
-    $hostPlayerId = count($players) > 0 ? (int)$players[0]['id'] : null;
+    $hostPlayerId = getHostPlayerId($gameId);
+    $hostPresence = getHostPresenceInfo($gameId);
     $judgeId = $currentRound >= 1 ? getRoundJudgePlayerId($gameId, $currentRound) : null;
+    $timing = getRoundTimingInfo($gameId, $currentRound);
 
     $submittedStmt = $pdo->prepare("
         SELECT player_id
@@ -885,6 +1384,7 @@ function getGameState($gameId, $playerId): array {
         $p['is_turn'] = (
             $status === 'playing'
             && $currentRound >= 1
+            && !$timing['expired']
             && !$p['is_judge']
             && $winnerPlayerId === null
             && !in_array($pid, $submittedPlayerIds, true)
@@ -895,6 +1395,7 @@ function getGameState($gameId, $playerId): array {
     $playerTurn = (
         $status === 'playing'
         && $currentRound >= 1
+        && !$timing['expired']
         && !$isJudge
         && $winnerPlayerId === null
         && !in_array($playerId, $submittedPlayerIds, true)
@@ -906,6 +1407,11 @@ function getGameState($gameId, $playerId): array {
         'players' => $players,
         'is_host' => $isHost,
         'is_judge' => $isJudge,
+        'can_manage_players' => canManagePlayersForRound($gameId, $playerId),
+        'can_refund_hand' => canPlayerRefundHand($gameId, $playerId),
+        'host_player_id' => $hostPlayerId,
+        'host_offline' => $hostPresence['host_offline'],
+        'host_offline_seconds' => $hostPresence['host_offline_seconds'],
         'judge_player_id' => $judgeId,
         'is_player_turn' => $playerTurn,
         'can_pick_winner' => canPlayerPickWinner($gameId, $playerId),
@@ -916,6 +1422,11 @@ function getGameState($gameId, $playerId): array {
         'player_hand' => getPlayerHandForGame($gameId, $playerId),
         'expected_submissions' => getExpectedSubmissionsCount($gameId),
         'received_submissions' => count($submittedPlayerIds),
+        'round_time_limit_seconds' => $timing['time_limit_seconds'],
+        'round_started_at' => $timing['started_at'],
+        'round_deadline_ts' => $timing['deadline_ts'],
+        'round_seconds_left' => $timing['seconds_left'],
+        'round_expired' => $timing['expired'],
     ];
 
     return $state;
